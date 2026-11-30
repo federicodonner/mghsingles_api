@@ -126,6 +126,11 @@ const messages = {
   LINE_NOT_FOUND: "Esa carta no está en el pedido.",
   ORDER_COMPLETED: "El pedido fue entregado y cobrado.",
   ORDER_HANDED_OVER: "Las cartas fueron entregadas a su dueño.",
+  ORDER_DELIVERED_UNPAID: "El pedido fue entregado. Falta cobrarlo.",
+  ORDER_PAID_UNDELIVERED: "El pedido fue cobrado. Falta entregarlo.",
+  ORDER_ALREADY_PAID: "El pedido ya fue cobrado.",
+  PREPARE_ALREADY_PULLED:
+    "Esta carta ya fue separada. Quitala desde Pedidos.",
   CARD_NOT_AVAILABLE: "Esta carta no está a la venta.",
   WISHLIST_REPEAT: "Esa carta ya está en tu lista de deseados.",
   WISHLIST_NOT_FOUND: "Ese deseado no existe.",

@@ -316,8 +316,12 @@ router.get(
     }
     const q = String(req.query.q).trim();
 
+    // `stock=any`: names with ANY copy in the system, sellable or not — the
+    // till's search lists every copy, so it suggests every name it can show.
     const IN_STOCK =
-      req.query.stock === "1"
+      req.query.stock === "any"
+        ? { card: { some: {} } }
+        : req.query.stock === "1"
         ? {
             card: {
               some: {

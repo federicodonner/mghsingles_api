@@ -75,7 +75,10 @@ export async function creditFor(db, collectionid) {
 //                 purchase.
 //   storeCredit — loaded by hand by the shop, e.g. a tournament prize ("store
 //                 credit"). Spendable on a purchase only; never paid out.
-// Both clamped at zero. Kept apart everywhere the balance is shown.
+// saleMoney is clamped at zero; storeCredit is NOT — it can go negative (a
+// deduction bigger than the balance, or a purchase paid with credit that cost
+// more than the customer had), and that debt is kept and shown as negative.
+// Kept apart everywhere the balance is shown.
 export async function creditBalances(db, collectionid) {
   const [sales, adjustments] = await Promise.all([
     db.sale.findMany({
@@ -97,7 +100,7 @@ export async function creditBalances(db, collectionid) {
   const storeCredit = new Decimal(adjustments._sum.amount ?? 0);
   return {
     saleMoney: saleMoney.isNegative() ? ZERO : saleMoney,
-    storeCredit: storeCredit.isNegative() ? ZERO : storeCredit,
+    storeCredit,
   };
 }
 
@@ -167,13 +170,14 @@ export async function payConsignor(tx, collectionIds, amount, date) {
   return total;
 }
 
-// Spend up to `amount` of a collection's credit, oldest debts first.
+// Spend `amount` of a collection's credit: positive store credit first, then
+// sale money oldest debts first, and whatever is still left is charged to
+// store credit, taking it NEGATIVE (the customer now owes the shop).
 //
 // Whole sales are settled front to back and the boundary sale is settled
 // partially, so "sell one expensive card, buy several cheap ones over a
-// month" works without ever splitting a sale row. Returns the Decimal
-// actually consumed (less than `amount` when the credit ran out) and writes
-// the `credit` ledger row; the caller decides what to do about a remainder.
+// month" works without ever splitting a sale row. Always consumes the whole
+// `amount`; returns it as a Decimal and writes the `credit` ledger row.
 export async function consumeCredit(tx, collectionid, amount, date) {
   let left = round2(amount);
   let consumed = ZERO;
@@ -224,6 +228,17 @@ export async function consumeCredit(tx, collectionid, amount, date) {
       left = left.sub(take);
       consumed = consumed.add(take);
     }
+  }
+
+  // FINALLY, a bill bigger than both balances goes on store credit anyway:
+  // the shortfall is a negative "spent" adjustment, so the store credit ends
+  // up negative by exactly what the customer still owes.
+  if (left.gt(ZERO)) {
+    await tx.creditadjustment.create({
+      data: { collectionid, amount: left.neg(), date, note: ADJ_SPENT_NOTE },
+    });
+    consumed = consumed.add(left);
+    left = ZERO;
   }
 
   if (consumed.gt(ZERO)) {

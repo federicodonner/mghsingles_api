@@ -194,12 +194,15 @@ router.get(
   })
 );
 
-// Create a storage unit — the shop's own, always.
+// Create a storage unit — the shop's own, or (2026-11-30) on behalf of a user.
 //
-// A customer's container is created by the customer from /mystorage, because
-// it starts in THEIR hands (released) and only they know what they own. The
-// shop creating furniture on a customer's behalf would invent a container the
-// customer never brought in, so no owner is accepted here.
+// `owner`: null / "shop" / omitted for the shop's own furniture, or a player
+// id to create it in that user's name. A container the shop creates for
+// somebody is created in the shop's hands (for sale), as if the user had just
+// brought it in: the shop is the one holding it while it fills it. Its `name`
+// is the owner-facing name (what the user sees in their app), exactly like a
+// container the user created themselves; the shop can add a store label later.
+// Customers still create their own from /mystorage too.
 //
 // An edition box also takes `cardset`, and takes it ONLY at creation: the set
 // is what the box is, so changing it later would not relabel a box, it would
@@ -215,6 +218,36 @@ router.post(
     }
     const prisma = req.prisma;
     const type = req.body.type;
+
+    const rawOwner = req.body.owner;
+    const ownerId =
+      rawOwner === undefined || rawOwner === null || rawOwner === "" || rawOwner === "shop"
+        ? null
+        : parseInt(rawOwner, 10);
+    if (ownerId !== null && !(ownerId > 0)) {
+      return res.status(400).json({ message: messages.PARAMETERS_ERROR });
+    }
+    if (ownerId !== null) {
+      // An edition box is the shop's own set checklist (see PUT below).
+      if (type === "edition_box") {
+        return res.status(400).json({ message: messages.EDITION_SHOP_ONLY });
+      }
+      const owner = await prisma.player.findUnique({
+        where: { id: ownerId },
+        select: { id: true },
+      });
+      if (!owner) {
+        return res.status(404).json({ message: messages.USER_NOT_FOUND });
+      }
+      // Cards added to it go into the owner's collection, so they need one.
+      const coll = await prisma.collection.findFirst({
+        where: { playerid: ownerId, active: true },
+        select: { id: true },
+      });
+      if (!coll) {
+        return res.status(400).json({ message: messages.OWNER_NO_COLLECTION });
+      }
+    }
 
     let cardsetcode = null;
     if (type === "edition_box") {
@@ -239,7 +272,7 @@ router.post(
         name: String(req.body.name).trim(),
         type,
         cardsetcode,
-        playerid: null,
+        playerid: ownerId,
         // Created by the shop, so it is on the shelf and for sale.
         state: "for_sale",
         // Everything is browsable except an edition box: a set checklist is

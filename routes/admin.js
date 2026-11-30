@@ -20,7 +20,11 @@ import {
   payConsignor,
   ZERO as CREDIT_ZERO,
 } from "../services/credit.js";
-import { applyReferencePrices, pinnedSell } from "../services/pricing.js";
+import {
+  applyReferencePrices,
+  pinnedSell,
+  gradedSell,
+} from "../services/pricing.js";
 import { buildPlayerHistory } from "../services/playerHistory.js";
 import { exchangeRate, setExchangeRate, toPesos } from "../services/exchange.js";
 import {
@@ -277,6 +281,12 @@ const ORDER_LINE_INCLUDE = {
   cardplacement: { select: { id: true, pulled: true } },
 };
 
+// How a line got into its order (cart / autobuy / match / counter). Lines
+// from before `origin` was recorded: one linked to a wish was an auto-buy.
+function lineOrigin(line) {
+  return line.origin ?? (line.wishlistid ? "autobuy" : null);
+}
+
 // A customer's pending bag as Pedidos shows it: only the units already
 // pulled. Copies still waiting are on Home's prepare queue and are left out
 // here — counted in `waiting` so the screen can say so, never listed or
@@ -307,6 +317,11 @@ function describeOrder(whole) {
     created: order.created,
     expires: order.expires,
     closed: order.closed,
+    // Delivery and charging are separate steps: completed = delivered.
+    paidat: order.paidat,
+    delivered: order.status === "completed",
+    paid: order.paidat != null,
+    pickupbox: order.pickupbox ?? null,
     player: order.player
       ? { id: order.player.id, name: order.player.name }
       : null,
@@ -317,6 +332,7 @@ function describeOrder(whole) {
       price: line.price,
       pricepesos: line.pricepesos,
       kind: line.kind,
+      origin: lineOrigin(line),
       ...lineDisplay(line),
       condition: line.card?.cardcondition?.name ?? null,
       language: line.card?.cardlanguage?.name ?? null,
@@ -377,87 +393,222 @@ router.get(
   })
 );
 
-// The customer came in and paid.
+// --------------------------------------------------------------------------
+// Handing an order over and charging for it.
 //
-// This is a real sale: it writes sale rows through the same service the counter
-// uses, so the consignor is owed their share exactly as if it had been sold
-// over the counter. Stock is only decremented here — a reservation never
-// touched it.
-router.post(
-  "/order/:orderId/complete",
-  [check("orderId").isNumeric()],
-  asyncHandler(async (req, res) => {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      return res.status(400).json({ message: messages.PARAMETERS_ERROR });
-    }
-    const prisma = req.prisma;
-    const id = parseInt(req.params.orderId, 10);
+// Two separate steps, in either order (2026-11-30): DELIVER (the cards leave
+// the shop — stock drops and the sale rows that pay each consignor are
+// written; `status` becomes completed) and CHARGE (the customer pays, cash or
+// credit; `paidat` is stamped). An order is finished when both are done; until
+// then it stays on Pedidos. The till (a counter bag) still does both at once
+// through /complete.
+//
+// Charging before delivering freezes the bag: the copies still on Home's
+// prepare queue are split off first (exactly as delivering does), so what was
+// paid for is exactly what will be handed over, and a paid bag accepts no new
+// cards, cannot lose any and never expires.
+// --------------------------------------------------------------------------
 
-    const order = await prisma.order.findUnique({
-      where: { id },
-      include: {
-        orderline: {
-          include: {
-            card: {
-              include: {
-                cardgeneral: {
-                  select: {
-                    name: true,
-                    cardsetcode: true,
-                    cardsetname: true,
-                    image: true,
-                  },
+// The order with everything delivering or charging it needs.
+function checkoutOrder(prisma, id) {
+  return prisma.order.findUnique({
+    where: { id },
+    include: {
+      orderline: {
+        include: {
+          card: {
+            include: {
+              cardgeneral: {
+                select: {
+                  name: true,
+                  cardsetcode: true,
+                  cardsetname: true,
+                  image: true,
                 },
-                collection: { select: { percent: true } },
               },
+              collection: { select: { percent: true } },
             },
-            // Which physical copies are in the bag, so the right ones are the
-            // ones removed.
-            cardplacement: { select: { id: true, pulled: true } },
           },
+          // Which physical copies are in the bag, so the right ones are the
+          // ones removed.
+          cardplacement: { select: { id: true, pulled: true } },
         },
       },
-    });
-    if (!order) {
-      return res.status(404).json({ message: messages.ORDER_NOT_FOUND });
-    }
-    if (order.status !== "pending") {
-      return res.status(400).json({ message: messages.ORDER_NOT_PENDING });
-    }
-    // Only what is already in the bag is handed over and charged. Copies still
-    // waiting to be pulled stay reserved on Home's prepare queue, moved into a
-    // fresh pending order inside the transaction below.
-    const lines = order.orderline
-      .map((line) =>
-        order.playerid == null
-          ? line
-          : {
-              ...line,
-              quantity: readyQuantity(line),
-              cardplacement: line.cardplacement.filter((pl) => pl.pulled),
-            }
-      )
-      .filter((line) => line.quantity > 0);
-    if (!lines.length) {
-      return res.status(409).json({ message: messages.ORDER_STILL_PREPARING });
-    }
+    },
+  });
+}
 
-    // Stock can have moved since the reservation — a counter sale of the same
-    // card does not know about holds. Re-check before committing.
-    const short = lines.find(
-      (line) => !line.card || line.quantity > line.card.quantity
+// What is handed over / charged. On a pending customer bag only the copies
+// already pulled — the rest stay reserved on Home's prepare queue and are
+// moved into a fresh pending order when the bag is delivered or charged. A
+// delivered order is already exactly what left the shop.
+function checkoutLines(order) {
+  if (order.playerid == null || order.status !== "pending") {
+    return order.orderline.filter((line) => line.quantity > 0);
+  }
+  return order.orderline
+    .map((line) => ({
+      ...line,
+      quantity: readyQuantity(line),
+      cardplacement: line.cardplacement.filter((pl) => pl.pulled),
+    }))
+    .filter((line) => line.quantity > 0);
+}
+
+// What the customer is charged for: everything but their own cards going home.
+function chargeTotal(lines) {
+  return lines
+    .filter((line) => line.kind !== "withdrawal")
+    .reduce(
+      (sum, line) => sum.add(new Prisma.Decimal(line.price).mul(line.quantity)),
+      CREDIT_ZERO
     );
-    if (short) {
-      return res.status(400).json({
+}
+
+// The checks before delivering a pending order: something to hand over, and
+// the stock still there (a counter sale of the same card does not know about
+// holds). Returns an error response body, or null when good to go.
+function deliverProblem(order, lines) {
+  if (order.status !== "pending") {
+    return [400, { message: messages.ORDER_NOT_PENDING }];
+  }
+  if (!lines.length) {
+    return [409, { message: messages.ORDER_STILL_PREPARING }];
+  }
+  const short = lines.find(
+    (line) => !line.card || line.quantity > line.card.quantity
+  );
+  if (short) {
+    return [
+      400,
+      {
         message: messages.ORDER_NOT_ENOUGH_STOCK,
         card: {
           id: short.cardid,
           name: short.card?.cardgeneral?.name ?? null,
           available: short.card?.quantity ?? 0,
         },
+      },
+    ];
+  }
+  return null;
+}
+
+// Hand the cards over: a real sale, written through the same service the
+// counter uses, so the consignor is owed their share exactly as if it had been
+// sold over the counter. Stock is only decremented here — a reservation never
+// touched it.
+async function deliverInTx(tx, order, lines, today) {
+  await splitOffUnpulled(tx, order);
+  for (const line of lines) {
+    const placementIds = line.cardplacement.map((pl) => pl.id);
+    // Freeze the card's identity onto the line before recordSale/
+    // recordWithdrawal can delete a sold-out card's stock row — otherwise the
+    // SET NULL takes the line's name and set with it.
+    await tx.orderline.update({
+      where: { id: line.id },
+      data: cardSnapshot(line.card),
+    });
+    if (line.kind === "withdrawal") {
+      // The customer's own consigned card going home. No sale row, because
+      // there is no buyer and nobody to pay out — writing one would credit the
+      // owner for buying their own card.
+      await recordWithdrawal(tx, {
+        card: line.card,
+        quantity: line.quantity,
+        placementIds,
+      });
+    } else {
+      await recordSale(tx, {
+        card: line.card,
+        quantity: line.quantity,
+        price: Number(line.price),
+        // The frozen commission base (a floored rare's real price).
+        baseprice: line.baseprice != null ? Number(line.baseprice) : null,
+        date: today,
+        placementIds,
       });
     }
+  }
+  await tx.order.update({
+    where: { id: order.id },
+    data: {
+      status: "completed",
+      closed: today,
+      // Nothing to charge (all of it was the customer's own cards going
+      // home): delivering it is the whole job.
+      ...(order.paidat == null && chargeTotal(lines).lte(0)
+        ? { paidat: today }
+        : {}),
+    },
+  });
+}
+
+// Charge the order: stamp it paid and, with `payWithCredit`, settle the whole
+// bill on the buyer's credit — store credit, then sale money oldest first, and
+// any shortfall takes store credit negative. Returns the split for the till,
+// or null on a cash charge.
+async function chargeInTx(tx, order, lines, payWithCredit, today, split = true) {
+  // Charging a bag not yet delivered freezes it to what is in it now. (Not
+  // when the caller has just delivered it — that already split it.)
+  if (split && order.status === "pending") await splitOffUnpulled(tx, order);
+
+  let settlement = null;
+  const total = chargeTotal(lines);
+  if (payWithCredit && total.gt(0)) {
+    const collection = await tx.collection.findFirst({
+      where: { playerid: order.playerid, active: true },
+      select: { id: true },
+    });
+    if (collection) {
+      const used = await consumeCredit(tx, collection.id, total, today);
+      // Record the split on the order so the customer's history can show what
+      // this purchase cost in cash vs credit, instead of a loose "used credit"
+      // event floating beside it.
+      await tx.order.update({
+        where: { id: order.id },
+        data: { creditused: used },
+      });
+      settlement = {
+        creditused: used.toFixed(2),
+        cashdue: total.sub(used).toFixed(2),
+      };
+    }
+  }
+  await tx.order.update({ where: { id: order.id }, data: { paidat: today } });
+  return settlement;
+}
+
+// Load + basic checks shared by the three routes. Sends the error itself and
+// returns null when the request cannot go on.
+async function loadForCheckout(req, res) {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) {
+    res.status(400).json({ message: messages.PARAMETERS_ERROR });
+    return null;
+  }
+  const order = await checkoutOrder(req.prisma, parseInt(req.params.orderId, 10));
+  if (!order) {
+    res.status(404).json({ message: messages.ORDER_NOT_FOUND });
+    return null;
+  }
+  return order;
+}
+
+// The till: a counter sale is handed over and paid on the spot, so it does
+// both steps at once. (Pedidos uses /deliver and /charge separately.)
+router.post(
+  "/order/:orderId/complete",
+  [check("orderId").isNumeric()],
+  asyncHandler(async (req, res) => {
+    const order = await loadForCheckout(req, res);
+    if (!order) return;
+    if (order.paidat != null) {
+      return res.status(400).json({ message: messages.ORDER_ALREADY_PAID });
+    }
+    const lines = checkoutLines(order);
+    const problem = deliverProblem(order, lines);
+    if (problem) return res.status(problem[0]).json(problem[1]);
 
     // Paying with store credit needs a customer to owe money to; a counter
     // bag has nobody behind it.
@@ -467,79 +618,114 @@ router.post(
     }
 
     const today = nowSeconds();
-    const settlement = await prisma.$transaction(async (tx) => {
-      await splitOffUnpulled(tx, order);
-      for (const line of lines) {
-        const placementIds = line.cardplacement.map((pl) => pl.id);
-        // Freeze the card's identity onto the line before recordSale/
-        // recordWithdrawal can delete a sold-out card's stock row — otherwise
-        // the SET NULL takes the line's name and set with it.
-        await tx.orderline.update({
-          where: { id: line.id },
-          data: cardSnapshot(line.card),
-        });
-        if (line.kind === "withdrawal") {
-          // The customer's own consigned card going home. No sale row, because
-          // there is no buyer and nobody to pay out — writing one would credit
-          // the owner for buying their own card.
-          await recordWithdrawal(tx, {
-            card: line.card,
-            quantity: line.quantity,
-            placementIds,
-          });
-        } else {
-          await recordSale(tx, {
-            card: line.card,
-            quantity: line.quantity,
-            price: Number(line.price),
-            // The frozen commission base (a floored rare's real price).
-            baseprice: line.baseprice != null ? Number(line.baseprice) : null,
-            date: today,
-            placementIds,
-          });
-        }
-      }
-      await tx.order.update({
-        where: { id },
-        data: { status: "completed", closed: today },
-      });
-
-      // Settle as much of the bill as the buyer's credit covers — what the
-      // store owes them for their own sold cards, consumed oldest first. The
-      // remainder is cash across the counter, reported so the till knows what
-      // to charge.
-      if (!payWithCredit) return null;
-      const total = lines
-        .filter((line) => line.kind !== "withdrawal")
-        .reduce(
-          (sum, line) => sum.add(new Prisma.Decimal(line.price).mul(line.quantity)),
-          CREDIT_ZERO
-        );
-      if (total.lte(0)) return null;
-      const collection = await tx.collection.findFirst({
-        where: { playerid: order.playerid, active: true },
-        select: { id: true },
-      });
-      if (!collection) return null;
-      const used = await consumeCredit(tx, collection.id, total, today);
-      // Record the split on the order so the customer's history can show what
-      // this purchase cost in cash vs credit, instead of a loose "used credit"
-      // event floating beside it.
-      await tx.order.update({ where: { id }, data: { creditused: used } });
-      return { creditused: used.toFixed(2), cashdue: total.sub(used).toFixed(2) };
+    const settlement = await req.prisma.$transaction(async (tx) => {
+      await deliverInTx(tx, order, lines, today);
+      return chargeInTx(tx, order, lines, payWithCredit, today, false);
     });
 
     // Nothing was charged if the whole bag was the customer's own cards going
     // home, so do not claim it was.
-    const chargedForAnything = lines.some(
-      (line) => line.kind !== "withdrawal"
-    );
+    const chargedForAnything = lines.some((line) => line.kind !== "withdrawal");
     return res.status(200).json({
       message: chargedForAnything
         ? messages.ORDER_COMPLETED
         : messages.ORDER_HANDED_OVER,
       ...(settlement ?? {}),
     });
+  })
+);
+
+// Hand a customer's order over, charged or not. An unpaid delivered order
+// stays on Pedidos marked "Falta cobrar".
+router.post(
+  "/order/:orderId/deliver",
+  [check("orderId").isNumeric()],
+  asyncHandler(async (req, res) => {
+    const order = await loadForCheckout(req, res);
+    if (!order) return;
+    const lines = checkoutLines(order);
+    const problem = deliverProblem(order, lines);
+    if (problem) return res.status(problem[0]).json(problem[1]);
+
+    await req.prisma.$transaction((tx) =>
+      deliverInTx(tx, order, lines, nowSeconds())
+    );
+    const chargedForAnything = lines.some((line) => line.kind !== "withdrawal");
+    return res.status(200).json({
+      message: !chargedForAnything
+        ? messages.ORDER_HANDED_OVER
+        : order.paidat != null
+        ? messages.ORDER_COMPLETED
+        : messages.ORDER_DELIVERED_UNPAID,
+    });
+  })
+);
+
+// Charge a customer's order, delivered or not. Body: { paywithcredit }.
+// An order paid but not yet delivered stays on Pedidos marked "Falta
+// entregar".
+router.post(
+  "/order/:orderId/charge",
+  [check("orderId").isNumeric()],
+  asyncHandler(async (req, res) => {
+    const order = await loadForCheckout(req, res);
+    if (!order) return;
+    if (order.paidat != null) {
+      return res.status(400).json({ message: messages.ORDER_ALREADY_PAID });
+    }
+    if (order.status !== "pending" && order.status !== "completed") {
+      return res.status(400).json({ message: messages.ORDER_NOT_PENDING });
+    }
+    const lines = checkoutLines(order);
+    if (!lines.length) {
+      return res.status(409).json({ message: messages.ORDER_STILL_PREPARING });
+    }
+    const payWithCredit = req.body?.paywithcredit === true;
+    if (payWithCredit && !order.playerid) {
+      return res.status(400).json({ message: messages.CREDIT_NOT_YOURS });
+    }
+
+    const settlement = await req.prisma.$transaction((tx) =>
+      chargeInTx(tx, order, lines, payWithCredit, nowSeconds())
+    );
+    return res.status(200).json({
+      message:
+        order.status === "completed"
+          ? messages.ORDER_COMPLETED
+          : messages.ORDER_PAID_UNDELIVERED,
+      ...(settlement ?? {}),
+    });
+  })
+);
+
+
+// Which pick-up box the order's bag is in — free text, set from Pedidos.
+// Body: { pickupbox }; an empty string clears it.
+router.put(
+  "/order/:orderId/pickupbox",
+  [check("orderId").isNumeric()],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ message: messages.PARAMETERS_ERROR });
+    }
+    if (typeof req.body?.pickupbox !== "string") {
+      return res.status(400).json({ message: messages.PARAMETERS_ERROR });
+    }
+    const pickupbox = req.body.pickupbox.trim().slice(0, 100) || null;
+    try {
+      const updated = await req.prisma.order.update({
+        where: { id: parseInt(req.params.orderId, 10) },
+        data: { pickupbox },
+        select: { pickupbox: true },
+      });
+      return res.status(200).json(updated);
+    } catch (e) {
+      if (e?.code === "P2025") {
+        return res.status(404).json({ message: messages.ORDER_NOT_FOUND });
+      }
+      throw e;
+    }
   })
 );
 
@@ -582,6 +768,10 @@ router.delete(
     }
     if (order.status !== "pending") {
       return res.status(400).json({ message: messages.ORDER_NOT_PENDING });
+    }
+    // A paid bag is frozen: what was charged is what gets handed over.
+    if (order.paidat != null) {
+      return res.status(400).json({ message: messages.ORDER_ALREADY_PAID });
     }
     const line = await prisma.orderline.findFirst({
       where: { id: lineId, orderid: orderId },
@@ -695,6 +885,10 @@ router.post(
     if (order.status !== "pending") {
       return res.status(400).json({ message: messages.ORDER_NOT_PENDING });
     }
+    // A paid bag is frozen: what was charged is what gets handed over.
+    if (order.paidat != null) {
+      return res.status(400).json({ message: messages.ORDER_ALREADY_PAID });
+    }
 
     // Cancelling from Pedidos cancels the bag the shop can see: what is
     // already pulled. Copies still waiting on the prepare queue stay reserved
@@ -765,6 +959,13 @@ async function openCounterBag(prisma) {
 // holds. So every row carries its sellable placements (filed in a for-sale
 // container, not in a bag), each with the address to match against the real
 // card, and the owner so staff see whose consignment they are selling.
+//
+// EVERY copy in the system is listed (2026-11-30), not only the sellable ones:
+// staff asking "do we have it?" want the answer even when the copy is in a
+// retired container, a customer's bag, or an unapproved/inactive collection.
+// Each copy says whether it can be rung up (`sellable`) and, if not, why
+// (`blocked`: bagged | state | unapproved | inactive); the till only offers
+// "Añadir" on sellable ones.
 router.get(
   "/countersale/search",
   [check("name").trim().isLength({ min: 2 })],
@@ -780,19 +981,16 @@ router.get(
 
     const cards = await prisma.card.findMany({
       where: {
-        approved: true,
-        collection: { active: true },
         cardgeneral: { name: { contains: name, mode: "insensitive" } },
       },
       include: {
         cardgeneral: true,
         cardcondition: { select: { name: true } },
         cardlanguage: { select: { name: true } },
-        collection: { select: { player: { select: { name: true } } } },
-        cardplacement: {
-          where: { orderlineid: null, storage: { state: "for_sale" } },
-          include: LOCATION_INCLUDE,
+        collection: {
+          select: { active: true, player: { select: { name: true } } },
         },
+        cardplacement: { include: LOCATION_INCLUDE },
       },
       orderBy: [{ id: "asc" }],
       // The till types a name, not a category — a match this wide means the
@@ -801,6 +999,16 @@ router.get(
     });
 
     const { reserved, offSale } = await availabilityFor(prisma, cards);
+
+    // Why a copy cannot be rung up, or null when it can. The card-level
+    // reasons first: they apply to every copy of the row.
+    const blockedFor = (card, location) => {
+      if (!card.collection?.active) return "inactive";
+      if (!card.approved) return "unapproved";
+      if (location?.bagged) return "bagged";
+      if (location && location.state !== "for_sale") return "state";
+      return null;
+    };
 
     return res.status(200).json({
       cards: cards
@@ -816,11 +1024,31 @@ router.get(
           language: card.cardlanguage?.name ?? null,
           owner: card.collection?.player?.name ?? null,
           price: card.price,
-          available: availableOf(card, reserved, offSale),
-          copies: sortLocations(card.cardplacement.map(describeLocation)),
+          sellable: blockedFor(card, null) === null,
+          // Unfiled stock (no placement) of a row that cannot be sold reads
+          // as "not for sale" rather than "no location".
+          blocked: blockedFor(card, null),
+          available:
+            blockedFor(card, null) === null
+              ? availableOf(card, reserved, offSale)
+              : 0,
+          copies: sortLocations(card.cardplacement.map(describeLocation)).map(
+            (location) => {
+              const blocked = blockedFor(card, location);
+              return { ...location, sellable: blocked === null, blocked };
+            }
+          ),
         }))
-        // A row with nothing to hand over would only offer disabled buttons.
-        .filter((row) => row.available > 0 || row.copies.length > 0),
+        // Sellable copies first, so the one to ring up is at the top.
+        .map((row) => ({
+          ...row,
+          copies: [
+            ...row.copies.filter((c) => c.sellable),
+            ...row.copies.filter((c) => !c.sellable),
+          ],
+        }))
+        // A row with no copies at all and no stock is a ghost.
+        .filter((row) => row.copies.length > 0 || row.available > 0),
     });
   })
 );
@@ -895,6 +1123,7 @@ router.post(
             pricepesos: toPesos(card.price ?? 0, await exchangeRate(tx)),
             baseprice: card.baseprice ?? null,
             kind: "purchase",
+            origin: "counter",
           },
         });
         lineId = created.id;
@@ -1035,6 +1264,10 @@ router.post(
     }
     if (order.status !== "pending") {
       return res.status(400).json({ message: messages.ORDER_NOT_PENDING });
+    }
+    // A paid bag is frozen: what was charged is what gets handed over.
+    if (order.paidat != null) {
+      return res.status(400).json({ message: messages.ORDER_ALREADY_PAID });
     }
 
     const updated = await prisma.order.update({
@@ -1355,6 +1588,7 @@ router.get(
             image: line.card?.cardgeneral?.image ?? null,
             variant: line.card?.variant ?? null,
             kind: line.kind,
+            origin: lineOrigin(line),
             price: line.price,
             location: describeLocation(pl),
           });
@@ -1441,6 +1675,99 @@ router.post(
       return res.status(404).json({ message: messages.ORDER_NOT_FOUND });
     }
     return res.status(200).json({ message: messages.MATCH_SET_ASIDE, ready: outcome.ready });
+  })
+);
+
+// Drop ONE copy from a customer's order instead of separating it — the shop's
+// side of the "Quitar" the customer has on their own order (the card cannot
+// be found, is damaged, …). Only a copy still waiting on the prepare queue:
+// it never left its pocket, so unlinking it puts it straight back on sale.
+// Its line shrinks by one (or goes), and an order left with no lines is
+// cancelled. If what remains is all separated, the customer is told it is
+// ready, exactly as when the last copy is pulled.
+router.post(
+  "/prepare/:placementId/drop",
+  [check("placementId").isNumeric()],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ message: messages.PARAMETERS_ERROR });
+    }
+    const prisma = req.prisma;
+    const placementId = parseInt(req.params.placementId, 10);
+
+    const outcome = await prisma.$transaction(async (tx) => {
+      const pl = await tx.cardplacement.findUnique({
+        where: { id: placementId },
+        include: {
+          orderline: {
+            include: {
+              order: {
+                select: { id: true, playerid: true, status: true, paidat: true },
+              },
+            },
+          },
+        },
+      });
+      const line = pl?.orderline;
+      const order = line?.order;
+      if (!pl || !line || !order || order.status !== "pending") {
+        return { notFound: true };
+      }
+      if (order.paidat != null) return { paid: true };
+      // Separated copies are in the bag: Pedidos' "Quitar" handles those.
+      if (pl.pulled) return { pulled: true };
+
+      await tx.cardplacement.update({
+        where: { id: placementId },
+        data: { orderlineid: null, pulled: false },
+      });
+      if (line.quantity > 1) {
+        await tx.orderline.update({
+          where: { id: line.id },
+          data: { quantity: line.quantity - 1 },
+        });
+      } else {
+        await tx.orderline.delete({ where: { id: line.id } });
+      }
+
+      const lines = await tx.orderline.count({ where: { orderid: order.id } });
+      if (lines === 0) {
+        await tx.order.update({
+          where: { id: order.id },
+          data: { status: "cancelled", closed: nowSeconds() },
+        });
+        return { cancelled: true };
+      }
+      const unpulled = await tx.cardplacement.count({
+        where: { orderline: { is: { orderid: order.id } }, pulled: false },
+      });
+      if (unpulled === 0 && order.playerid) {
+        await tx.notification.create({
+          data: {
+            playerid: order.playerid,
+            kind: "order_ready",
+            orderid: order.id,
+            created: nowSeconds(),
+          },
+        });
+      }
+      return { cancelled: false };
+    });
+
+    if (outcome.notFound) {
+      return res.status(404).json({ message: messages.ORDER_NOT_FOUND });
+    }
+    if (outcome.paid) {
+      return res.status(400).json({ message: messages.ORDER_ALREADY_PAID });
+    }
+    if (outcome.pulled) {
+      return res.status(409).json({ message: messages.PREPARE_ALREADY_PULLED });
+    }
+    return res.status(200).json({
+      message: outcome.cancelled ? messages.ORDER_CANCELLED : messages.LINE_REMOVED,
+      ordercancelled: outcome.cancelled,
+    });
   })
 );
 
@@ -1942,12 +2269,14 @@ router.get(
       }
     }
 
-    const clampSum = (byCollection, collections) => {
+    // Sale money is clamped at zero; store credit may be negative (the
+    // customer owes the shop), so it is shown as-is.
+    const sumOf = (byCollection, collections, clamp) => {
       let total = CREDIT_ZERO;
       for (const c of collections) {
         total = total.add(byCollection.get(c.id) ?? CREDIT_ZERO);
       }
-      return (total.isNegative() ? CREDIT_ZERO : total).toString();
+      return (clamp && total.isNegative() ? CREDIT_ZERO : total).toString();
     };
 
     return res.status(200).json(
@@ -1959,8 +2288,8 @@ router.get(
           email: p.email,
           phone: p.phone,
           role: p.role,
-          saleMoney: isCustomer ? clampSum(saleMoneyByCollection, p.collection) : null,
-          storeCredit: isCustomer ? clampSum(storeCreditByCollection, p.collection) : null,
+          saleMoney: isCustomer ? sumOf(saleMoneyByCollection, p.collection, true) : null,
+          storeCredit: isCustomer ? sumOf(storeCreditByCollection, p.collection, false) : null,
         };
       })
     );
@@ -2011,7 +2340,8 @@ router.put(
 
 // Adjust a customer's store credit by a signed amount, entered in PESOS and
 // stored in dollars at today's rate. A positive amount grants credit, a
-// negative one removes it; both are spendable at the counter like sale credit.
+// negative one removes it — and may take the balance below zero, which is
+// kept and shown as a negative store credit.
 router.post(
   "/player/:playerId/credit",
   [owner, check("playerId").isNumeric()],
@@ -2316,8 +2646,14 @@ router.get(
 // they get an automatic default (35c / 50c) from the pricing pipeline, so a
 // null price on those is transient, not a card waiting on a human. Everything
 // listed is a rare/mythic/special with no CardKingdom reference and no fixed
-// price. One row per distinct stock card, only those with a copy physically in
-// a for-sale container (not in a pick-up bag).
+// price. Only cards with a copy physically in a for-sale container (not in a
+// pick-up bag).
+//
+// ONE ROW PER CARD (printing + finish), not per stock row: the same card
+// loaded in several languages or conditions (or by several consignors) is
+// priced once — `cardids` lists every unpriced stock row it stands for and
+// `instock` sums their copies. POST /admin/unpriced/:cardId/price prices them
+// all. Foil and non-foil stay apart: they are different prices.
 router.get(
   "/unpriced",
   asyncHandler(async (req, res) => {
@@ -2344,21 +2680,108 @@ router.get(
       },
     });
 
+    const byCard = new Map();
+    for (const card of cards) {
+      const key = `${card.scryfallid}|${card.variant}`;
+      const row = byCard.get(key);
+      if (row) {
+        row.cardids.push(card.id);
+        row.instock += card._count.cardplacement;
+        continue;
+      }
+      byCard.set(key, {
+        cardid: card.id,
+        cardids: [card.id],
+        scryfallid: card.scryfallid,
+        name: card.cardgeneral?.name ?? null,
+        cardsetcode: card.cardgeneral?.cardsetcode ?? null,
+        cardsetname: card.cardgeneral?.cardsetname ?? null,
+        image: card.cardgeneral?.image ?? null,
+        rarity: card.cardgeneral?.rarity ?? null,
+        variant: card.variant,
+        instock: card._count.cardplacement,
+      });
+    }
+
     return res.status(200).json(
-      cards
-        .map((card) => ({
-          cardid: card.id,
-          scryfallid: card.scryfallid,
-          name: card.cardgeneral?.name ?? null,
-          cardsetcode: card.cardgeneral?.cardsetcode ?? null,
-          cardsetname: card.cardgeneral?.cardsetname ?? null,
-          image: card.cardgeneral?.image ?? null,
-          rarity: card.cardgeneral?.rarity ?? null,
-          variant: card.variant,
-          instock: card._count.cardplacement,
-        }))
-        .sort((a, b) => (a.name ?? "").localeCompare(b.name ?? ""))
+      [...byCard.values()].sort((a, b) =>
+        (a.name ?? "").localeCompare(b.name ?? "")
+      )
     );
+  })
+);
+
+// Price a card from the "sin precio" list ONCE for every version of it in the
+// shop: every stock row of the same printing and finish (any language, any
+// condition, any consignor) that has no price yet. The price entered is the
+// NM price; each copy gets it times its condition's sell multiplier (Precios
+// page), on a 5-cent step, with the $1 floor on rares/mythics — the same
+// rules a CardKingdom reference goes through (services/pricing.js
+// gradedSell). Rows that already have a price are left alone.
+//
+// Body: { price (NM), pricelocked } — pricelocked as in PUT /card/:id/price.
+// Returns { updated } — how many stock rows were priced.
+router.post(
+  "/unpriced/:cardId/price",
+  [owner, check("cardId").isNumeric()],
+  asyncHandler(async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ message: messages.PARAMETERS_ERROR });
+    }
+    const price = Number(req.body?.price);
+    if (req.body?.price == null || !(price >= 0)) {
+      return res.status(400).json({ message: messages.PARAMETERS_ERROR });
+    }
+    const prisma = req.prisma;
+    const card = await prisma.card.findUnique({
+      where: { id: parseInt(req.params.cardId, 10) },
+      select: {
+        scryfallid: true,
+        variant: true,
+        cardgeneral: { select: { rarity: true } },
+      },
+    });
+    if (!card || !card.scryfallid) {
+      return res.status(404).json({ message: messages.CARD_NOT_FOUND });
+    }
+    const rarity = card.cardgeneral?.rarity ?? null;
+
+    const [copies, conditions] = await Promise.all([
+      prisma.card.findMany({
+        where: {
+          scryfallid: card.scryfallid,
+          variant: card.variant,
+          price: null,
+          collection: { active: true },
+        },
+        select: { id: true, conditionid: true },
+      }),
+      prisma.cardcondition.findMany({
+        select: { id: true, sellmultiplier: true },
+      }),
+    ]);
+    const multiplierFor = new Map(
+      conditions.map((c) => [c.id, c.sellmultiplier])
+    );
+
+    const now = nowSeconds();
+    const pricelocked = req.body?.pricelocked !== false;
+    await prisma.$transaction(
+      copies.map((copy) => {
+        const next = gradedSell(price, multiplierFor.get(copy.conditionid), rarity);
+        return prisma.card.update({
+          where: { id: copy.id },
+          data: {
+            price: next.price,
+            baseprice: next.baseprice,
+            priceupdate: now,
+            pricelocked,
+          },
+        });
+      })
+    );
+    return res.status(200).json({ updated: copies.length });
   })
 );
 

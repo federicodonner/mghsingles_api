@@ -147,7 +147,7 @@ export async function setAsideMatch(prisma, matchId, placementid, { pulled = fal
   await prisma.$transaction(async (tx) => {
     // One open bag per customer; anything already set aside joins it.
     let bag = await tx.order.findFirst({
-      where: { playerid: match.playerid, status: "pending" },
+      where: { playerid: match.playerid, status: "pending", paidat: null },
       orderBy: { created: "asc" },
     });
     if (!bag) {
@@ -191,6 +191,7 @@ export async function setAsideMatch(prisma, matchId, placementid, { pulled = fal
           pricepesos,
           baseprice,
           kind: match.kind,
+          origin: "match",
         },
       });
       lineId = created.id;

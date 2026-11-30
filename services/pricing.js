@@ -71,6 +71,17 @@ export function pinnedSell(pinPrice, rarity) {
   return sellPricesFor(new Prisma.Decimal(pinPrice), rarity);
 }
 
+// A hand-entered NM price carried down to one copy's grade: NM × the
+// condition's sell multiplier, on a 5-cent step like every derived price, then
+// the $1 floor on rares/mythics. A multiplier of 1 (NM itself) keeps the
+// typed price exactly — only a price the system derived gets rounded.
+export function gradedSell(nmPrice, sellMultiplier, rarity) {
+  const nm = new Prisma.Decimal(nmPrice);
+  const mult = new Prisma.Decimal(sellMultiplier ?? 1);
+  const derived = mult.equals(1) ? toCents(nm) : toNickel(nm.mul(mult));
+  return sellPricesFor(derived, rarity);
+}
+
 // Decimal-or-null equality, for deciding whether a row actually changed.
 function sameMoney(a, b) {
   if (a === null || a === undefined) return b === null || b === undefined;

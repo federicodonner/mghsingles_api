@@ -42,6 +42,7 @@ function describeOrder(order) {
     created: order.created,
     expires: order.expires,
     closed: order.closed,
+    paid: order.paidat != null,
     player: order.player ? { id: order.player.id, name: order.player.name } : undefined,
     lines: order.orderline.map((line) => ({
       id: line.id,
@@ -207,6 +208,7 @@ router.post(
           // The commission base rides along too: a floored rare pays its
           // consignor from the real price, frozen with the quote.
           baseprice: byId.get(Number(line.cardid)).baseprice ?? null,
+          origin: "cart",
         })),
       });
       return tx.order.findUnique({
@@ -241,6 +243,10 @@ router.delete(
     }
     if (order.status !== "pending") {
       return res.status(400).json({ message: messages.ORDER_NOT_PENDING });
+    }
+    // A paid bag is frozen: what was charged is what gets handed over.
+    if (order.paidat != null) {
+      return res.status(400).json({ message: messages.ORDER_ALREADY_PAID });
     }
 
     await prisma.$transaction(async (tx) => {
@@ -291,6 +297,10 @@ router.delete(
     }
     if (order.status !== "pending") {
       return res.status(400).json({ message: messages.ORDER_NOT_PENDING });
+    }
+    // A paid bag is frozen: what was charged is what gets handed over.
+    if (order.paidat != null) {
+      return res.status(400).json({ message: messages.ORDER_ALREADY_PAID });
     }
     const line = await prisma.orderline.findFirst({
       where: { id: lineId, orderid: orderId },

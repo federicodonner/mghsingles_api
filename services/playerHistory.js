@@ -18,7 +18,12 @@ export async function buildPlayerHistory(prisma, playerId) {
 
   const [orders, sales, adjustments, payments] = await Promise.all([
     prisma.order.findMany({
-      where: { playerid: playerId, status: "completed" },
+      // Delivered OR charged: a purchase the moment either step happens, so a
+      // credit spend never shows up without the Compra that explains it.
+      where: {
+        playerid: playerId,
+        OR: [{ status: "completed" }, { paidat: { not: null } }],
+      },
       include: {
         orderline: {
           include: {
@@ -49,7 +54,7 @@ export async function buildPlayerHistory(prisma, playerId) {
 
   const events = [];
 
-  // Purchases: the charged lines of each completed order (withdrawals are the
+  // Purchases: the charged lines of each delivered or charged order (withdrawals are the
   // customer's own cards going home, not a purchase).
   for (const order of orders) {
     const bought = order.orderline.filter((l) => l.kind !== "withdrawal");
@@ -66,7 +71,10 @@ export async function buildPlayerHistory(prisma, playerId) {
     const creditused = Math.min(Number(order.creditused) || 0, total);
     events.push({
       type: "purchase",
-      date: order.closed ?? order.created,
+      date: order.closed ?? order.paidat ?? order.created,
+      // What is still missing on this purchase, if anything.
+      unpaid: order.paidat == null,
+      undelivered: order.status !== "completed",
       total: total.toFixed(2),
       totalpesos: totalpesos != null ? String(totalpesos) : null,
       creditused: creditused.toFixed(2),

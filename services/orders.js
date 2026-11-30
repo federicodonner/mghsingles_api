@@ -31,7 +31,12 @@ export async function releaseExpiredOrders(prisma) {
   // Anything the shop set aside for an order that has now lapsed goes back on
   // the shelf, so it stops being invisible in its container.
   const lapsing = await prisma.order.findMany({
-    where: { status: "pending", expires: { not: null, lt: nowSeconds() } },
+    where: {
+      status: "pending",
+      // A paid bag is the customer's already; it never lapses.
+      paidat: null,
+      expires: { not: null, lt: nowSeconds() },
+    },
     select: { id: true },
   });
   if (lapsing.length) {
@@ -56,7 +61,12 @@ export async function releaseExpiredOrders(prisma) {
   // untouched whether or not RESERVATION_DAYS is set now. Turning expiry on
   // later only affects orders placed from that point.
   const { count } = await prisma.order.updateMany({
-    where: { status: "pending", expires: { not: null, lt: nowSeconds() } },
+    where: {
+      status: "pending",
+      // A paid bag is the customer's already; it never lapses.
+      paidat: null,
+      expires: { not: null, lt: nowSeconds() },
+    },
     data: { status: "expired", closed: nowSeconds() },
   });
   return count;
@@ -87,7 +97,8 @@ import { exchangeRate, toPesos } from "./exchange.js";
 // side at today's rate. `rate` is passed so a whole cart freezes at one rate.
 export async function reserveIntoBag(tx, playerId, card, count, rate, wishlistid = null) {
   let bag = await tx.order.findFirst({
-    where: { playerid: playerId, status: "pending" },
+    // A paid bag is frozen; new cards open a fresh one.
+    where: { playerid: playerId, status: "pending", paidat: null },
     orderBy: { created: "asc" },
   });
   if (!bag) {
@@ -131,6 +142,7 @@ export async function reserveIntoBag(tx, playerId, card, count, rate, wishlistid
         baseprice,
         kind: "purchase",
         wishlistid,
+        origin: wishlistid ? "autobuy" : "cart",
       },
     });
     lineId = created.id;
@@ -239,6 +251,7 @@ export async function splitOffUnpulled(tx, order) {
         baseprice: line.baseprice,
         kind: line.kind,
         wishlistid: line.wishlistid,
+        origin: line.origin,
       },
     });
     await tx.orderline.update({
