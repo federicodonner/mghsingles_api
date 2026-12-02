@@ -456,82 +456,138 @@ export async function reassignStorageCollection(
   targetCollectionId,
   newPlayerId
 ) {
-  return prisma.$transaction(async (tx) => {
-    const placements = await tx.cardplacement.findMany({
-      where: { storageid: storageId, orderlineid: null },
-      include: { card: true },
-    });
-
-    let moved = 0;
-    for (const placement of placements) {
-      const source = placement.card;
-      if (!source || source.collectionid === targetCollectionId) continue;
-
-      // The copy's new home: same printing/grade/language/finish, the target
-      // collection. Same-identity rows merge, as everywhere in this module.
-      const existing = await tx.card.findFirst({
-        where: {
-          collectionid: targetCollectionId,
-          scryfallid: source.scryfallid,
-          conditionid: source.conditionid,
-          languageid: source.languageid,
-          variant: source.variant,
-        },
-      });
-      const target =
-        existing ??
-        (await tx.card.create({
-          data: {
-            collectionid: targetCollectionId,
-            scryfallid: source.scryfallid,
-            conditionid: source.conditionid,
-            languageid: source.languageid,
-            variant: source.variant,
-            quantity: 0,
+  // Set-based on purpose: a fixed handful of queries however big the
+  // container is. The per-copy version (≈7 round trips a copy) blew through
+  // the interactive-transaction timeout on a few hundred cards in production.
+  return prisma.$transaction(
+    async (tx) => {
+      const placements = await tx.cardplacement.findMany({
+        where: { storageid: storageId, orderlineid: null },
+        select: {
+          id: true,
+          card: {
+            select: {
+              id: true,
+              collectionid: true,
+              scryfallid: true,
+              conditionid: true,
+              languageid: true,
+              variant: true,
+            },
           },
-        }));
-      if (!existing) {
-        await applyFixedPrice(tx, target);
-        await applyReferencePrices(tx, { onlyCardIds: [target.id] });
-      }
+        },
+        orderBy: { id: "asc" },
+      });
+      const moving = placements.filter(
+        (p) => p.card && p.card.collectionid !== targetCollectionId
+      );
 
-      const highest = await tx.cardplacement.aggregate({
-        where: { cardid: target.id },
-        _max: { copyindex: true },
-      });
-      await tx.cardplacement.update({
-        where: { id: placement.id },
-        data: { cardid: target.id, copyindex: (highest._max.copyindex ?? 0) + 1 },
-      });
-      await tx.card.update({
-        where: { id: target.id },
-        data: { quantity: { increment: 1 } },
-      });
+      if (moving.length) {
+        // The copy's new home: same printing/grade/language/finish in the
+        // target collection. Same-identity rows merge, as everywhere here.
+        const keyOf = (c) =>
+          `${c.scryfallid}|${c.conditionid}|${c.languageid}|${c.variant}`;
+        const scryfallIds = [...new Set(moving.map((p) => p.card.scryfallid))];
+        const existing = await tx.card.findMany({
+          where: {
+            collectionid: targetCollectionId,
+            scryfallid: { in: scryfallIds },
+          },
+          orderBy: { id: "asc" },
+        });
+        const targetByKey = new Map();
+        for (const c of existing) {
+          if (!targetByKey.has(keyOf(c))) targetByKey.set(keyOf(c), c.id);
+        }
 
-      // Shrink the row the copy left; the last copy takes the row with it.
-      const remaining = await tx.cardplacement.count({
-        where: { cardid: source.id },
-      });
-      if (remaining <= 0) {
-        await tx.card.delete({ where: { id: source.id } });
-      } else {
-        await tx.card.update({
-          where: { id: source.id },
-          data: { quantity: remaining },
+        const missing = new Map();
+        for (const { card } of moving) {
+          const k = keyOf(card);
+          if (!targetByKey.has(k) && !missing.has(k)) missing.set(k, card);
+        }
+        if (missing.size) {
+          const created = await tx.card.createManyAndReturn({
+            data: [...missing.values()].map((c) => ({
+              collectionid: targetCollectionId,
+              scryfallid: c.scryfallid,
+              conditionid: c.conditionid,
+              languageid: c.languageid,
+              variant: c.variant,
+              quantity: 0,
+            })),
+          });
+          for (const c of created) targetByKey.set(keyOf(c), c.id);
+
+          // A freshly created row is priced on the spot, like any other birth:
+          // pins first (only the printings that have one), then the reference.
+          const pinned = await tx.fixedprice.findMany({
+            where: { scryfallid: { in: created.map((c) => c.scryfallid) } },
+            select: { scryfallid: true },
+          });
+          const pinnedIds = new Set(pinned.map((p) => p.scryfallid));
+          for (const c of created) {
+            if (pinnedIds.has(c.scryfallid)) await applyFixedPrice(tx, c);
+          }
+          await applyReferencePrices(tx, {
+            onlyCardIds: created.map((c) => c.id),
+          });
+        }
+
+        // Each moved copy gets the next free copyindex on its new row.
+        const targetIds = [
+          ...new Set(moving.map((p) => targetByKey.get(keyOf(p.card)))),
+        ];
+        const maxes = await tx.cardplacement.groupBy({
+          by: ["cardid"],
+          where: { cardid: { in: targetIds } },
+          _max: { copyindex: true },
+        });
+        const nextIndex = new Map(
+          maxes.map((m) => [m.cardid, (m._max.copyindex ?? 0) + 1])
+        );
+        const ids = [];
+        const cardIds = [];
+        const copyIndexes = [];
+        for (const p of moving) {
+          const targetId = targetByKey.get(keyOf(p.card));
+          const idx = nextIndex.get(targetId) ?? 1;
+          nextIndex.set(targetId, idx + 1);
+          ids.push(p.id);
+          cardIds.push(targetId);
+          copyIndexes.push(idx);
+        }
+        await tx.$executeRaw`
+          UPDATE cardplacement AS cp
+             SET cardid = v.cardid, copyindex = v.copyindex
+            FROM unnest(${ids}::int[], ${cardIds}::int[], ${copyIndexes}::int[])
+                 AS v(id, cardid, copyindex)
+           WHERE cp.id = v.id`;
+
+        // Quantity IS the placement count (see the top of this module): resync
+        // every row a copy left or joined, and drop the ones left empty.
+        const touched = [
+          ...new Set([...targetIds, ...moving.map((p) => p.card.id)]),
+        ];
+        await tx.$executeRaw`
+          UPDATE card AS c
+             SET quantity = (SELECT count(*) FROM cardplacement cp WHERE cp.cardid = c.id)
+           WHERE c.id = ANY(${touched}::int[])`;
+        await tx.card.deleteMany({
+          where: { id: { in: touched }, quantity: { lte: 0 } },
         });
       }
-      moved++;
-    }
 
-    // Flip the container's owner in the SAME transaction, so the cards and the
-    // container can never disagree about who they belong to. `undefined` leaves
-    // it untouched (caller only wanted a re-home); `null` means the shop.
-    if (newPlayerId !== undefined) {
-      await tx.storage.update({
-        where: { id: storageId },
-        data: { playerid: newPlayerId },
-      });
-    }
-    return moved;
-  });
+      // Flip the container's owner in the SAME transaction, so the cards and the
+      // container can never disagree about who they belong to. `undefined` leaves
+      // it untouched (caller only wanted a re-home); `null` means the shop.
+      if (newPlayerId !== undefined) {
+        await tx.storage.update({
+          where: { id: storageId },
+          data: { playerid: newPlayerId },
+        });
+      }
+      return moving.length;
+    },
+    { timeout: 30000, maxWait: 10000 }
+  );
 }
