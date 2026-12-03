@@ -7,6 +7,7 @@ import { Router } from "express";
 var router = Router();
 import { check, validationResult } from "express-validator";
 import { Prisma } from "@prisma/client";
+import { DEFAULT_FINISH, finishesFor } from "../services/finishes.js";
 import messages from "../data/messages.js";
 import asyncHandler from "../middleware/asyncHandler.js";
 import { owner } from "../middleware/authentication.js";
@@ -2013,22 +2014,26 @@ router.get(
       orderBy: [{ updated: "desc" }],
     });
 
-    // How many stock rows currently carry each pin, so the page can say
-    // "sin stock" on a pin that is waiting for copies to arrive.
+    // How many stock rows currently carry each pin (same printing AND
+    // finish), so the page can say "sin stock" on a pin that is waiting for
+    // copies to arrive.
+    const keyOf = (scryfallid, finish) => `${scryfallid}:${finish}`;
     const counts = await prisma.card.groupBy({
-      by: ["scryfallid"],
+      by: ["scryfallid", "variant"],
       where: {
         scryfallid: { in: pins.map((p) => p.scryfallid) },
         collection: { active: true },
       },
       _count: { _all: true },
     });
-    const inStock = new Map(counts.map((c) => [c.scryfallid, c._count._all]));
+    const inStock = new Map(
+      counts.map((c) => [keyOf(c.scryfallid, c.variant), c._count._all])
+    );
+    const pinned = new Set(pins.map((p) => keyOf(p.scryfallid, p.finish)));
 
-    const legacy = await prisma.card.findMany({
+    const lockedRows = await prisma.card.findMany({
       where: {
         collection: { active: true },
-        scryfallid: { notIn: pins.map((p) => p.scryfallid) },
         OR: [{ pricelocked: true }, { buypricelocked: true }],
       },
       include: {
@@ -2038,11 +2043,16 @@ router.get(
       },
       orderBy: [{ id: "asc" }],
     });
+    // A locked row whose printing+finish has a pin is that pin's doing.
+    const legacy = lockedRows.filter(
+      (card) => !pinned.has(keyOf(card.scryfallid, card.variant))
+    );
 
     return res.status(200).json([
       ...pins.map((pin) => ({
         kind: "version",
         scryfallid: pin.scryfallid,
+        variant: pin.finish,
         name: pin.cardgeneral?.name ?? null,
         image: pin.cardgeneral?.image ?? null,
         cardsetcode: pin.cardgeneral?.cardsetcode ?? null,
@@ -2053,7 +2063,7 @@ router.get(
         pricelocked: pin.price !== null,
         buypricelocked: pin.buyprice !== null,
         revert: pin.revert,
-        instock: inStock.get(pin.scryfallid) ?? 0,
+        instock: inStock.get(keyOf(pin.scryfallid, pin.finish)) ?? 0,
       })),
       ...legacy.map((card) => ({
         kind: "row",
@@ -2076,7 +2086,8 @@ router.get(
   })
 );
 
-// Fix a price by PRINTING, in stock or not.
+// Fix a price by PRINTING and FINISH, in stock or not. Body:
+// { scryfallid, finish (default nonfoil), price, buyprice, revert }.
 //
 // The pin is stored on the printing (`fixedprice`) and stamped onto whatever
 // stock exists right now; stock that arrives later is stamped at creation
@@ -2097,10 +2108,16 @@ router.put(
 
     const printing = await prisma.cardgeneral.findUnique({
       where: { scryfallid },
-      select: { scryfallid: true },
+      select: { scryfallid: true, finishes: true, rarity: true },
     });
     if (!printing) {
       return res.status(404).json({ message: messages.CARD_NOT_FOUND });
+    }
+    // Each finish of a printing is its own pin. Omitted = nonfoil, so older
+    // clients keep working; a finish the printing was never made in is refused.
+    const finish = String(req.body.finish ?? DEFAULT_FINISH).trim();
+    if (!finishesFor(printing).includes(finish)) {
+      return res.status(400).json({ message: messages.PARAMETERS_ERROR });
     }
 
     const now = nowSeconds();
@@ -2126,8 +2143,8 @@ router.put(
     }
 
     await prisma.fixedprice.upsert({
-      where: { scryfallid },
-      create: { scryfallid, ...pinData, updated: now },
+      where: { scryfallid_finish: { scryfallid, finish } },
+      create: { scryfallid, finish, ...pinData, updated: now },
       update: { ...pinData, updated: now },
     });
 
@@ -2135,17 +2152,14 @@ router.put(
     if (pinData.price !== undefined) {
       // The pin obeys the $1 floor: a rare/mythic set below $1 sells at $1 with
       // the pin kept as the commission base (baseprice).
-      const general = await prisma.cardgeneral.findUnique({
-        where: { scryfallid },
-        select: { rarity: true },
-      });
-      const { price, baseprice } = pinnedSell(pinData.price, general?.rarity ?? null);
+      const { price, baseprice } = pinnedSell(pinData.price, printing.rarity ?? null);
       if (revert) {
         // Fill only the rows CardKingdom has not priced (price null), and
         // leave them unlocked so a future reference wins.
         const r = await prisma.card.updateMany({
           where: {
             scryfallid,
+            variant: finish,
             collection: { active: true },
             pricelocked: false,
             price: null,
@@ -2155,7 +2169,7 @@ router.put(
         count += r.count;
       } else {
         const r = await prisma.card.updateMany({
-          where: { scryfallid, collection: { active: true } },
+          where: { scryfallid, variant: finish, collection: { active: true } },
           data: {
             price,
             baseprice,
@@ -2168,7 +2182,7 @@ router.put(
     }
     if (pinData.buyprice !== undefined) {
       const r = await prisma.card.updateMany({
-        where: { scryfallid, collection: { active: true } },
+        where: { scryfallid, variant: finish, collection: { active: true } },
         data: {
           buyprice: pinData.buyprice,
           buypricelocked: true,
@@ -2186,7 +2200,7 @@ router.put(
 // rows unlock, and the reference price is put back straight away rather than
 // leaving a stale manual number until the nightly run.
 router.delete(
-  "/prices/fixed/:scryfallid",
+  "/prices/fixed/:scryfallid/:finish?",
   [owner, check("scryfallid").trim().notEmpty()],
   asyncHandler(async (req, res) => {
     const errors = validationResult(req);
@@ -2195,22 +2209,25 @@ router.delete(
     }
     const prisma = req.prisma;
     const scryfallid = String(req.params.scryfallid).trim();
+    const finish = String(req.params.finish ?? DEFAULT_FINISH).trim();
+    const where = { scryfallid_finish: { scryfallid, finish } };
 
-    const pin = await prisma.fixedprice.findUnique({ where: { scryfallid } });
+    const pin = await prisma.fixedprice.findUnique({ where });
     if (!pin) {
       return res.status(404).json({ message: messages.CARD_NOT_FOUND });
     }
     // The pin goes first: applyReferencePrices re-stamps any pin it can still
     // see, so deleting after unlocking would race it back on.
-    await prisma.fixedprice.delete({ where: { scryfallid } });
+    await prisma.fixedprice.delete({ where });
 
+    // Only this finish's rows: the other finish may have a pin of its own.
     const rows = await prisma.card.findMany({
-      where: { scryfallid },
+      where: { scryfallid, variant: finish },
       select: { id: true },
     });
     if (rows.length) {
       await prisma.card.updateMany({
-        where: { scryfallid },
+        where: { scryfallid, variant: finish },
         data: { pricelocked: false, buypricelocked: false },
       });
       await applyReferencePrices(prisma, {

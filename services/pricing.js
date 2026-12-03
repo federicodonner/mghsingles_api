@@ -16,6 +16,7 @@
 //      retail for the same card, so one side updating must not depend on the
 //      other.
 import { Prisma } from "@prisma/client";
+import { DEFAULT_FINISH } from "./finishes.js";
 
 const SOURCE = "cardkingdom";
 
@@ -89,7 +90,8 @@ function sameMoney(a, b) {
   return new Prisma.Decimal(a).equals(b);
 }
 
-// Stamp a printing's pinned price onto one stock row, if the printing has one.
+// Stamp a printing's pinned price onto one stock row, if that printing AND
+// finish has one (a foil row never picks up the non-foil pin).
 //
 // Called where card rows are BORN (adding to a collection, adding a copy to a
 // container), so a version fixed while out of stock prices its first arriving
@@ -99,7 +101,12 @@ function sameMoney(a, b) {
 export async function applyFixedPrice(db, card) {
   if (!card?.scryfallid) return null;
   const pin = await db.fixedprice.findUnique({
-    where: { scryfallid: card.scryfallid },
+    where: {
+      scryfallid_finish: {
+        scryfallid: card.scryfallid,
+        finish: card.variant ?? DEFAULT_FINISH,
+      },
+    },
     include: { cardgeneral: { select: { rarity: true } } },
   });
   if (!pin) return null;
@@ -157,13 +164,13 @@ export async function quotePrintings(prisma, printings) {
   const referenceFor = new Map(
     references.map((r) => [`${r.scryfallid}:${r.finish}`, r])
   );
-  const pinFor = new Map(pins.map((p) => [p.scryfallid, p]));
+  const pinFor = new Map(pins.map((p) => [`${p.scryfallid}:${p.finish}`, p]));
 
   const quotes = new Map();
   for (const printing of printings) {
     const finish = (printing.finishes ?? [])[0] ?? "nonfoil";
     const reference = referenceFor.get(`${printing.scryfallid}:${finish}`);
-    const pin = pinFor.get(printing.scryfallid);
+    const pin = pinFor.get(`${printing.scryfallid}:${finish}`);
     const rarity = printing.rarity ?? null;
     // A hard pin wins outright; a soft pin (revert) only while CardKingdom has
     // no reference — once it does, the quote follows the market. Either way the
@@ -339,6 +346,7 @@ export async function applyReferencePrices(
         where: {
           ...rowScope,
           scryfallid: pin.scryfallid,
+          variant: pin.finish,
           pricelocked: false,
           price: null,
         },
@@ -348,7 +356,12 @@ export async function applyReferencePrices(
     } else if (pin.price !== null) {
       // HARD pin: authoritative. Stamp onto every unlocked row and lock it.
       const { count } = await prisma.card.updateMany({
-        where: { ...rowScope, scryfallid: pin.scryfallid, pricelocked: false },
+        where: {
+          ...rowScope,
+          scryfallid: pin.scryfallid,
+          variant: pin.finish,
+          pricelocked: false,
+        },
         data: {
           price: pinPrice,
           baseprice: pinBase,
@@ -360,7 +373,12 @@ export async function applyReferencePrices(
     }
     if (pin.buyprice !== null) {
       const { count } = await prisma.card.updateMany({
-        where: { ...rowScope, scryfallid: pin.scryfallid, buypricelocked: false },
+        where: {
+          ...rowScope,
+          scryfallid: pin.scryfallid,
+          variant: pin.finish,
+          buypricelocked: false,
+        },
         data: { buyprice: pin.buyprice, buypricelocked: true, buypriceupdate: now },
       });
       pinned += count;

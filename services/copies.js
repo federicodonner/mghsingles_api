@@ -522,11 +522,15 @@ export async function reassignStorageCollection(
           // pins first (only the printings that have one), then the reference.
           const pinned = await tx.fixedprice.findMany({
             where: { scryfallid: { in: created.map((c) => c.scryfallid) } },
-            select: { scryfallid: true },
+            select: { scryfallid: true, finish: true },
           });
-          const pinnedIds = new Set(pinned.map((p) => p.scryfallid));
+          const pinnedKeys = new Set(
+            pinned.map((p) => `${p.scryfallid}:${p.finish}`)
+          );
           for (const c of created) {
-            if (pinnedIds.has(c.scryfallid)) await applyFixedPrice(tx, c);
+            if (pinnedKeys.has(`${c.scryfallid}:${c.variant}`)) {
+              await applyFixedPrice(tx, c);
+            }
           }
           await applyReferencePrices(tx, {
             onlyCardIds: created.map((c) => c.id),

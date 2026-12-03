@@ -18,7 +18,8 @@
     "backfill:commission": "node -r dotenv/config scripts/backfillCommission.mjs",
     "backfill:wishlistconstraints": "node -r dotenv/config scripts/backfillWishlistConstraints.mjs",
     "seed:dev": "node -r dotenv/config scripts/seedDev.mjs && npm run backfill:wishlistconstraints && npm run match:wishlists",
-    "backfill:orderpaid": "node -r dotenv/config scripts/backfillOrderPaid.mjs"
+    "backfill:orderpaid": "node -r dotenv/config scripts/backfillOrderPaid.mjs",
+    "backfill:fixedpricefinish": "node -r dotenv/config scripts/backfillFixedPriceFinish.mjs"
   },
   "repository": {
     "type": "git",

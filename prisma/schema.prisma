@@ -160,7 +160,7 @@ model cardgeneral {
   card            card[]
   sale            sale[]
   cardprice       cardprice[]
-  fixedprice      fixedprice?
+  fixedprice      fixedprice[]
 
   @@index([mtgjsonuuid])
 }
@@ -689,7 +689,12 @@ model cardprice {
 /// means "when it shows up, it costs this". A null side is not pinned and
 /// keeps following the market. Deleting the row unpins the version.
 model fixedprice {
-  scryfallid  String      @id
+  scryfallid  String
+  /// The finish the pin prices, in Scryfall's vocabulary (nonfoil / foil /
+  /// etched). Foil and non-foil of one printing are different prices, so each
+  /// gets its own pin; a pin only ever touches stock rows whose `variant`
+  /// matches.
+  finish      String      @default("nonfoil")
   price       Decimal?    @db.Decimal(10, 2)
   buyprice    Decimal?    @db.Decimal(10, 2)
   /// A SOFT pin: the fixed price is a stand-in used only while CardKingdom has
@@ -700,6 +705,8 @@ model fixedprice {
   revert      Boolean     @default(false)
   updated     Int
   cardgeneral cardgeneral @relation(fields: [scryfallid], references: [scryfallid], onDelete: Cascade, onUpdate: NoAction, map: "fixedprice_cardgeneral")
+
+  @@id([scryfallid, finish])
 }
 
 /// Shop-wide knobs with exactly one value, keyed by name — today just
