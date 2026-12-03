@@ -1,7 +1,12 @@
 #!/usr/bin/env node
-// CLI wrapper around the price sync.
+// CLI wrapper around the MTGJSON price sync.
 //
 //   npm run sync:prices
+//
+// FALLBACK ONLY since 2026-12-03: prices now come from CardKingdom's own
+// pricelist (npm run sync:ckprices, services/ckPriceSync.mjs). This stays
+// working so that, if that endpoint fails, re-enabling this in the Heroku
+// Scheduler (and disabling sync:ckprices) is the whole switch.
 //
 // The logic lives in services/priceSync.mjs so the identical code can run from
 // a Lambda (see lambda/priceSync.mjs) without being duplicated or restructured.

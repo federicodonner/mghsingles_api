@@ -1,5 +1,8 @@
 // Ingest CardKingdom reference prices from MTGJSON.
 //
+// FALLBACK ONLY since 2026-12-03 — see services/ckPriceSync.mjs, which reads
+// CardKingdom's pricelist directly. Kept working and uninvoked on purpose.
+//
 // Written as a plain async function taking a PrismaClient, so the same code
 // runs from the CLI (scripts/syncPrices.mjs), from a Heroku one-off dyno, or
 // from an AWS Lambda (lambda/priceSync.mjs) without being restructured.

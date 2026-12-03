@@ -12,6 +12,7 @@
     "sync:scryfall": "node -r dotenv/config scripts/syncScryfall.mjs",
     "match:wishlists": "node -r dotenv/config scripts/matchWishlists.mjs",
     "sync:prices": "node -r dotenv/config scripts/syncPrices.mjs",
+    "sync:ckprices": "node --max-old-space-size=256 -r dotenv/config scripts/syncCkPrices.mjs",
     "backfill:orderpesos": "node -r dotenv/config scripts/backfillOrderPesos.mjs",
     "backfill:cardsnapshot": "node -r dotenv/config scripts/backfillOrderCardSnapshot.mjs",
     "backfill:commission": "node -r dotenv/config scripts/backfillCommission.mjs",

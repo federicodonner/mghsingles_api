@@ -671,7 +671,8 @@ model cardprice {
   retail      Decimal? @db.Decimal(10, 2)
   buylist     Decimal? @db.Decimal(10, 2)
   currency    String?
-  /// The date MTGJSON stamped the quote with, not when it was imported.
+  /// When the source stamped the quote, not when it was imported: MTGJSON's date,
+  /// or the CardKingdom pricelist's created_at (its own clock) for the row's last change.
   pricedate   String?
   updated     Int
   cardgeneral cardgeneral @relation(fields: [scryfallid], references: [scryfallid], onDelete: Cascade, onUpdate: NoAction, map: "cardprice_cardgeneral")
