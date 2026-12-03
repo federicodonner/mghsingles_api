@@ -1771,7 +1771,18 @@ router.post(
   })
 );
 
-// How fresh the ingested data is. Cheap to call; reads only the run log.
+// How fresh the ingested data is, for the "Actualización de datos" card on the
+// Precios page. Cheap to call: three run-log lookups per source and one count.
+//
+// Per source:
+//   updated — the last run that actually ingested something (ok, not skipped):
+//             when, how many rows it wrote, and the upstream date it carried
+//             (CardKingdom's created_at, Scryfall's updated_at).
+//   checked — when the source was last looked at successfully, skips included.
+//             The CardKingdom sync does not log its "nothing new" checks, so
+//             there it equals `updated`.
+//   failed  — the latest run, if it failed AFTER the last success: a failure
+//             that was since fixed by a good run is not news.
 router.get(
   "/syncstatus",
   asyncHandler(async (req, res) => {
@@ -1779,37 +1790,41 @@ router.get(
 
     const sources = ["cardkingdom_prices", "default_cards", "wishlist_match"];
     const runs = await Promise.all(
-      sources.map((source) =>
-        prisma.syncrun.findFirst({
-          where: { source },
-          orderBy: { started: "desc" },
-        })
-      )
+      sources.map(async (source) => {
+        const latest = (where) =>
+          prisma.syncrun.findFirst({
+            where: { source, ...where },
+            orderBy: { started: "desc" },
+          });
+        const [updated, checked, last] = await Promise.all([
+          latest({ ok: true, skipped: false }),
+          latest({ ok: true }),
+          latest({}),
+        ]);
+        return {
+          source,
+          updated: updated && {
+            at: updated.finished ?? updated.started,
+            rows: updated.cards,
+            upstream: updated.bulkupdated,
+          },
+          checked: checked ? (checked.finished ?? checked.started) : null,
+          failed:
+            last && !last.ok ? { at: last.started, error: last.error } : null,
+        };
+      })
     );
 
-    const [pricedPrintings, totalPrintings] = await Promise.all([
-      prisma.cardprice.findMany({
-        where: { source: "cardkingdom" },
-        distinct: ["scryfallid"],
-        select: { scryfallid: true },
-      }),
+    const [[{ priced }], totalPrintings] = await Promise.all([
+      prisma.$queryRaw`
+        SELECT count(DISTINCT scryfallid)::int AS priced
+        FROM cardprice WHERE source = 'cardkingdom' AND retail IS NOT NULL`,
       prisma.cardgeneral.count(),
     ]);
 
     return res.status(200).json({
-      runs: sources.map((source, i) => ({
-        source,
-        started: runs[i]?.started ?? null,
-        ok: runs[i]?.ok ?? null,
-        skipped: runs[i]?.skipped ?? null,
-        rows: runs[i]?.cards ?? null,
-        pricedate: runs[i]?.bulkupdated ?? null,
-        error: runs[i]?.error ?? null,
-      })),
-      prices: {
-        printingsPriced: pricedPrintings.length,
-        printingsTotal: totalPrintings,
-      },
+      runs,
+      prices: { printingsPriced: priced, printingsTotal: totalPrintings },
     });
   })
 );
