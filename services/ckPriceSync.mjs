@@ -42,6 +42,8 @@
 //   * Finish: is_foil false -> nonfoil; foil whose variation says "Foil Etched"
 //     -> etched; any other foil -> foil.
 //   * Rows without a scryfall_id are skipped.
+//   * A finish the listed printing does not have moves to its ★ sibling
+//     (CK quotes 8ED "188★" foils under the non-foil "188"); see flush().
 //   * Several CardKingdom listings can carry the same Scryfall id and finish
 //     (The List / Mystery Booster reprints, collector's-edition and promo
 //     mix-ups). They share ONE price: the plain listing wins over a The List
@@ -260,11 +262,26 @@ export async function syncCardKingdomPrices(
       return `($${b + 1},$${b + 2},$${b + 3}::numeric,$${b + 4}::numeric)`;
     });
     const pricedate = values.length + 1;
+    // Star printings: Scryfall gives the foil of many older cards its own
+    // printing ("188★", foil-only), but CardKingdom quotes that foil under the
+    // NON-foil printing's id. When the listed printing lacks the finish, the
+    // price goes to its ★ sibling (same set, name, number + "★") that has it.
+    // DISTINCT ON keeps one row per target if CK ever lists both, preferring
+    // the direct match, since an upsert cannot touch one row twice.
     written += await prisma.$executeRawUnsafe(
       `INSERT INTO cardprice (scryfallid, source, finish, retail, buylist, currency, pricedate, updated)
-       SELECT v.scryfallid, '${SOURCE}', v.finish, v.retail, v.buylist, 'USD', $${pricedate}, ${updated}
+       SELECT DISTINCT ON (t.scryfallid, v.finish)
+              t.scryfallid, '${SOURCE}', v.finish, v.retail, v.buylist, 'USD', $${pricedate}, ${updated}
        FROM (VALUES ${tuples.join(",")}) AS v(scryfallid, finish, retail, buylist)
        JOIN cardgeneral c ON c.scryfallid = v.scryfallid
+       LEFT JOIN cardgeneral s
+         ON NOT (v.finish = ANY(c.finishes))
+        AND s.cardsetcode = c.cardsetcode
+        AND s.name = c.name
+        AND s.collectornumber = c.collectornumber || '★'
+        AND v.finish = ANY(s.finishes)
+       CROSS JOIN LATERAL (SELECT COALESCE(s.scryfallid, c.scryfallid) AS scryfallid) t
+       ORDER BY t.scryfallid, v.finish, (s.scryfallid IS NOT NULL)
        ON CONFLICT (scryfallid, source, finish) DO UPDATE SET
          retail    = COALESCE(EXCLUDED.retail, cardprice.retail),
          buylist   = EXCLUDED.buylist,
