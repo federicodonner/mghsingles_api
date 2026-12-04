@@ -8,7 +8,7 @@
 // after the entry was created is NOT included automatically; the customer
 // ticks it if they want it.
 //
-// Shared by every road that creates an entry (manual add, Moxfield import,
+// Shared by every road that creates an entry (manual add, deck-list import,
 // store add), by the PUT that validates an edit, and by the backfill that
 // converted the old empty lists.
 import { FINISHES, finishesFor } from "./finishes.js";

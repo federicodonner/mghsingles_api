@@ -16,7 +16,7 @@ var router = Router();
 import { check, validationResult } from "express-validator";
 import messages from "../data/messages.js";
 import { quotePrintings } from "../services/pricing.js";
-import { moxfieldDeckId, fetchMoxfieldDeck } from "../services/moxfield.js";
+import { parseDeckList, nameVariants } from "../services/deckList.js";
 import asyncHandler, { requirePlayerId } from "../middleware/asyncHandler.js";
 
 // Normalise a constraint list from the request: unique, right type, capped,
@@ -264,80 +264,92 @@ function union(current, incoming) {
   return [...current, ...incoming.filter((v) => !seen.has(v))];
 }
 
-// Add a card name to the wishlist, optionally constrained from the start.
-// Import a public Moxfield deck into the wishlist. Body: { url } — the
-// deck's URL (or bare public id). Every card the deck needs (commanders,
-// mainboard, sideboard) becomes a wishlist entry accepting EVERY option — the
-// customer narrows it afterwards if they care. Names
-// already on the list are left alone (an import must not widen or reset
-// what somebody already tuned), and names the catalogue does not know are
-// reported back instead of silently dropped.
+// The catalogue's spelling of an imported name, or null. Exact first
+// (case-insensitive), then the export-format variants (split cards written
+// "A/B"), then a double-faced card named by its front face only.
+async function catalogueName(prisma, name) {
+  for (const variant of nameVariants(name)) {
+    const known = await prisma.cardgeneral.findFirst({
+      where: { name: { equals: variant, mode: "insensitive" } },
+      select: { name: true },
+    });
+    if (known) return known.name;
+  }
+  const front = await prisma.cardgeneral.findFirst({
+    where: { name: { startsWith: `${name} // `, mode: "insensitive" } },
+    select: { name: true },
+  });
+  return front?.name ?? null;
+}
+
+// Add imported cards ([{ name, quantity }]) to a wishlist. Every new entry
+// accepts EVERY option — the customer narrows it afterwards if they care.
+// Names already on the list are left alone (an import must not widen or
+// reset what somebody already tuned), and names the catalogue does not know
+// are reported back instead of silently dropped.
+async function importCards(prisma, playerId, cards) {
+  let added = 0;
+  let existing = 0;
+  const notfound = [];
+  const shared = await sharedOptions(prisma);
+  const seen = new Set();
+  for (const { name, quantity } of cards) {
+    const known = await catalogueName(prisma, name);
+    if (!known) {
+      notfound.push(name);
+      continue;
+    }
+    // Two pasted spellings can land on one card ("Delver of Secrets" and its
+    // full name); the first wins, like an entry already on the list.
+    if (seen.has(known.toLowerCase())) continue;
+    seen.add(known.toLowerCase());
+    const already = await prisma.wishlist.findFirst({
+      where: {
+        playerid: playerId,
+        name: { equals: known, mode: "insensitive" },
+      },
+      select: { id: true },
+    });
+    if (already) {
+      existing++;
+      continue;
+    }
+    await prisma.wishlist.create({
+      data: {
+        playerid: playerId,
+        name: known,
+        created: Math.round(Date.now() / 1000),
+        quantity: readQuantity(quantity),
+        ...(await allOptions(prisma, known, shared)),
+      },
+    });
+    added++;
+  }
+  return { added, existing, notfound };
+}
+
+// Import a pasted deck list into the wishlist. Body: { text } — the plain
+// list any deck site exports ("1 Sol Ring", one per line; see
+// services/deckList.js).
+const MAX_LIST_CHARS = 200000;
 router.post(
-  "/import-moxfield",
+  "/import-list",
   asyncHandler(async (req, res) => {
     const playerId = requirePlayerId(req);
-    const prisma = req.prisma;
-
-    const deckId = moxfieldDeckId(req.body.url);
-    if (!deckId) {
-      return res.status(400).json({ message: messages.MOXFIELD_BAD_URL });
+    const text = req.body.text;
+    if (typeof text !== "string" || text.length > MAX_LIST_CHARS) {
+      return res.status(400).json({ message: messages.DECKLIST_EMPTY });
     }
-
-    let deck;
-    try {
-      deck = await fetchMoxfieldDeck(deckId);
-    } catch (err) {
-      return res.status(502).json({ message: messages.MOXFIELD_ERROR });
+    const { cards, truncated } = parseDeckList(text);
+    if (!cards.length) {
+      return res.status(400).json({ message: messages.DECKLIST_EMPTY });
     }
-    if (deck.status === 404) {
-      return res.status(404).json({ message: messages.MOXFIELD_NOT_FOUND });
-    }
-    if (deck.status !== 200) {
-      return res.status(502).json({ message: messages.MOXFIELD_ERROR });
-    }
-
-    let added = 0;
-    let existing = 0;
-    const notfound = [];
-    const shared = await sharedOptions(prisma);
-    for (const { name, quantity } of deck.cards) {
-      // Same bar as a manual add: only names the catalogue knows, stored in
-      // Scryfall's spelling.
-      const known = await prisma.cardgeneral.findFirst({
-        where: { name: { equals: name, mode: "insensitive" } },
-        select: { name: true },
-      });
-      if (!known) {
-        notfound.push(name);
-        continue;
-      }
-      const already = await prisma.wishlist.findFirst({
-        where: {
-          playerid: playerId,
-          name: { equals: known.name, mode: "insensitive" },
-        },
-        select: { id: true },
-      });
-      if (already) {
-        existing++;
-        continue;
-      }
-      await prisma.wishlist.create({
-        data: {
-          playerid: playerId,
-          name: known.name,
-          created: Math.round(Date.now() / 1000),
-          quantity: readQuantity(quantity),
-          ...(await allOptions(prisma, known.name, shared)),
-        },
-      });
-      added++;
-    }
-
-    return res.status(200).json({ added, existing, notfound });
+    const result = await importCards(req.prisma, playerId, cards);
+    return res.status(200).json({ ...result, truncated });
   })
 );
 
+// Add a card name to the wishlist, optionally constrained from the start.
 router.post(
   "/",
   [check("name").trim().notEmpty()],

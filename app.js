@@ -111,7 +111,7 @@ app.post("/player", authLimiter);
 // The bulk-import endpoints, throttled harder because each call is expensive.
 app.post("/storage/:id/import", importLimiter);
 app.post("/mystorage/:id/import", importLimiter);
-app.post("/wishlist/import-moxfield", importLimiter);
+app.post("/wishlist/import-list", importLimiter);
 
 // Middleware for authentication
 import {
